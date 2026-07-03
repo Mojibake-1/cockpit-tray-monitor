@@ -17,7 +17,8 @@ def row_value(row, index, default=0):
 
 
 def main():
-    db_path = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(r"~\.cc-switch\cc-switch.db")
+    db_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+        os.path.expanduser("~"), ".cc-switch", "cc-switch.db")
     day = _dt.datetime.now().date()
     date_text = day.isoformat()
 

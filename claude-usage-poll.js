@@ -27,10 +27,26 @@ const crypto = require('crypto');
 const { spawnSync } = require('child_process');
 
 const HOME = os.homedir();
+
+// The Claude desktop app keeps its Electron user-data dir in the per-platform
+// standard location.
+function defaultClaudeAppDir() {
+  if (process.platform === 'darwin') {
+    return path.join(HOME, 'Library', 'Application Support', 'Claude');
+  }
+  if (process.platform === 'win32') {
+    return path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Claude');
+  }
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, '.config'), 'Claude');
+}
+
 const CREDENTIALS_FILE = process.env.COCKPIT_CLAUDE_CREDENTIALS_FILE ||
   path.join(HOME, '.claude', '.credentials.json');
-const CLAUDE_APP_DIR = process.env.COCKPIT_CLAUDE_APP_DIR ||
-  path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Claude');
+const CLAUDE_APP_DIR = process.env.COCKPIT_CLAUDE_APP_DIR || defaultClaudeAppDir();
+// macOS Keychain service names: the Claude Code CLI stores its OAuth JSON
+// directly; the desktop app stores the Chromium safeStorage password.
+const CLI_KEYCHAIN_SERVICE = 'Claude Code-credentials';
+const APP_KEYCHAIN_SERVICE = 'Claude Safe Storage';
 const OUT_FILE = process.env.COCKPIT_CLAUDE_STATUS_FILE ||
   path.join(HOME, '.antigravity_cockpit', 'claude_statusline.json');
 const CLAUDE_VERSION = process.env.COCKPIT_CLAUDE_CODE_VERSION || '2.1.154';
@@ -97,17 +113,60 @@ function decryptChromeV10(value, key) {
   ]).toString('utf8');
 }
 
-function readClaudeAppCredentials() {
-  const localState = readJsonFile(path.join(CLAUDE_APP_DIR, 'Local State'));
-  const config = readJsonFile(path.join(CLAUDE_APP_DIR, 'config.json'));
-  const encryptedKey = localState && localState.os_crypt && localState.os_crypt.encrypted_key;
-  const tokenCache = config && (config['oauth:tokenCacheV2'] || config['oauth:tokenCache']);
-  if (!encryptedKey || !tokenCache) return null;
+// First keychain access from a new process can block for tens of seconds on
+// the user's "Allow" prompt, so this timeout is much longer than the HTTP one.
+const KEYCHAIN_TIMEOUT_MS = Number(process.env.COCKPIT_KEYCHAIN_TIMEOUT_MS || 45000);
 
-  try {
+function readKeychainPassword(service) {
+  const result = spawnSync('security', ['find-generic-password', '-s', service, '-w'], {
+    encoding: 'utf8',
+    timeout: KEYCHAIN_TIMEOUT_MS
+  });
+  if (result.status === 0 && result.stdout.trim()) {
+    return result.stdout.trim();
+  }
+  return null;
+}
+
+// macOS safeStorage: v10 = AES-128-CBC, key = PBKDF2(keychain password,
+// 'saltysalt', 1003, SHA1), IV = 16 spaces — the Chromium os_crypt scheme.
+function decryptChromeV10Mac(value, password) {
+  const raw = Buffer.from(value, 'base64');
+  if (raw.subarray(0, 3).toString('ascii') !== 'v10') return null;
+  const key = crypto.pbkdf2Sync(password, 'saltysalt', 1003, 16, 'sha1');
+  const decipher = crypto.createDecipheriv('aes-128-cbc', key, Buffer.alloc(16, ' '));
+  return Buffer.concat([
+    decipher.update(raw.subarray(3)),
+    decipher.final()
+  ]).toString('utf8');
+}
+
+function decryptTokenCache(tokenCache) {
+  if (process.platform === 'darwin') {
+    const password = readKeychainPassword(APP_KEYCHAIN_SERVICE);
+    if (!password) return null;
+    return decryptChromeV10Mac(tokenCache, password);
+  }
+  if (process.platform === 'win32') {
+    const localState = readJsonFile(path.join(CLAUDE_APP_DIR, 'Local State'));
+    const encryptedKey = localState && localState.os_crypt && localState.os_crypt.encrypted_key;
+    if (!encryptedKey) return null;
     const key = unprotectKey(encryptedKey);
     if (!key) return null;
-    const cache = JSON.parse(decryptChromeV10(tokenCache, key));
+    return decryptChromeV10(tokenCache, key);
+  }
+  return null;
+}
+
+function readClaudeAppCredentials() {
+  const config = readJsonFile(path.join(CLAUDE_APP_DIR, 'config.json'));
+  const tokenCache = config && (config['oauth:tokenCacheV2'] || config['oauth:tokenCache']);
+  if (!tokenCache) return null;
+
+  try {
+    const plain = decryptTokenCache(tokenCache);
+    if (!plain) return null;
+    const cache = JSON.parse(plain);
     const entries = Object.keys(cache)
       .map((id) => ({ id, value: cache[id] }))
       .filter((entry) => entry.value && entry.value.token)
@@ -129,14 +188,36 @@ function readClaudeAppCredentials() {
   }
 }
 
+// The Claude Code CLI on macOS stores its OAuth JSON in the login Keychain
+// instead of ~/.claude/.credentials.json.
+function readCliKeychainCredentials() {
+  if (process.platform !== 'darwin') return null;
+  const raw = readKeychainPassword(CLI_KEYCHAIN_SERVICE);
+  if (!raw) return null;
+  try {
+    const data = JSON.parse(raw);
+    return data && data.claudeAiOauth ? data : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+// Where the chosen credentials came from, so a refreshed token can be written
+// back to the same store (file or CLI keychain).
+let credentialSource = 'file';
+
 function readCredentials() {
-  const appCredentials = readClaudeAppCredentials();
-  const fileCredentials = readFileCredentials();
-  if (appCredentials && !shouldRefresh(appCredentials)) return appCredentials;
-  if (fileCredentials && !shouldRefresh(fileCredentials)) return fileCredentials;
-  if (appCredentials) return appCredentials;
-  if (fileCredentials) return fileCredentials;
-  fail(2, `Claude credentials not found (${CREDENTIALS_FILE})`);
+  const sources = [
+    { kind: 'app', data: readClaudeAppCredentials() },
+    { kind: 'keychain', data: readCliKeychainCredentials() },
+    { kind: 'file', data: readFileCredentials() }
+  ].filter((source) => source.data);
+  const chosen = sources.find((source) => !shouldRefresh(source.data)) || sources[0];
+  if (!chosen) {
+    fail(2, `Claude credentials not found (${CREDENTIALS_FILE})`);
+  }
+  credentialSource = chosen.kind;
+  return chosen.data;
 }
 
 function getAccessToken(data) {
@@ -218,6 +299,20 @@ function writeStatus(status) {
 }
 
 function writeCredentials(data) {
+  // Credentials that came from the CLI keychain go back to the CLI keychain,
+  // so the CLI keeps working after a refresh-token rotation.
+  if (credentialSource === 'keychain' && process.platform === 'darwin') {
+    const result = spawnSync('security', [
+      'add-generic-password', '-U',
+      '-s', CLI_KEYCHAIN_SERVICE,
+      '-a', os.userInfo().username,
+      '-w', JSON.stringify(data)
+    ], { encoding: 'utf8', timeout: KEYCHAIN_TIMEOUT_MS });
+    if (result.status === 0) {
+      return;
+    }
+  }
+  fs.mkdirSync(path.dirname(CREDENTIALS_FILE), { recursive: true });
   const tmp = `${CREDENTIALS_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
   fs.renameSync(tmp, CREDENTIALS_FILE);

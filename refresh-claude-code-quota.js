@@ -25,6 +25,14 @@ function getClaudeCommand() {
     return process.env.CLAUDE_CODE_COMMAND;
   }
 
+  if (process.platform !== 'win32') {
+    return existingPath(os.homedir(), '.local', 'bin', 'claude') ||
+      existingPath(os.homedir(), '.claude', 'local', 'claude') ||
+      existingPath('/opt/homebrew/bin', 'claude') ||
+      existingPath('/usr/local/bin', 'claude') ||
+      'claude';
+  }
+
   return existingPath(os.homedir(), '.local', 'bin', 'claude.exe') ||
     existingPath(os.homedir(), 'AppData', 'Roaming', 'npm', 'claude.cmd') ||
     'claude';

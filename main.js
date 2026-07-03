@@ -1,8 +1,12 @@
-const { app, BrowserWindow, Menu, ipcMain, screen, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, screen, shell } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+
+// On macOS there is no taskbar to overlay, so the widget becomes a menu bar
+// extra (Tray with a text title) instead of an always-on-top strip window.
+const IS_MAC = process.platform === 'darwin';
 
 const COCKPIT_DIR = path.join(os.homedir(), '.antigravity_cockpit');
 const CLAUDE_STATUSLINE_FILE = path.join(COCKPIT_DIR, 'claude_statusline.json');
@@ -16,6 +20,7 @@ const WIDGET_WIDTH = 560;
 const WIDGET_HEIGHT = 34;
 
 let mainWindow = null;
+let tray = null;
 let didRestorePosition = false;
 let refreshState = { status: 'idle', message: '' };
 let latestCcSwitch = { available: false, message: 'Waiting for CC Switch usage' };
@@ -186,16 +191,19 @@ function readCodexStatus() {
 }
 
 function sendSnapshot() {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    return;
-  }
-
-  mainWindow.webContents.send('snapshot', {
+  const snapshot = {
     codex: readCodexStatus(),
     claude: readClaudeStatus(),
     ccSwitch: latestCcSwitch,
     refresh: refreshState
-  });
+  };
+
+  if (tray) {
+    updateTray(snapshot);
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('snapshot', snapshot);
+  }
 }
 
 function getPythonCommand() {
@@ -203,7 +211,8 @@ function getPythonCommand() {
     return { command: process.env.PYTHON, args: [] };
   }
 
-  return { command: 'python', args: [] };
+  // macOS/Linux ship no bare `python`; the interpreter is `python3`.
+  return { command: process.platform === 'win32' ? 'python' : 'python3', args: [] };
 }
 
 function queryCcSwitchUsage() {
@@ -389,6 +398,11 @@ function runCodexUsagePoll() {
   if (!fs.existsSync(helperPath) || codexPolling) {
     return;
   }
+  // No accounts registry means Codex was never set up here — skip the poll so it
+  // doesn't fail every cycle (Codex is hidden from the tray in that case too).
+  if (process.env.COCKPIT_HIDE_CODEX !== '0' && !fs.existsSync(CODEX_ACCOUNTS_FILE)) {
+    return;
+  }
   codexPolling = true;
   const child = spawn(process.execPath, [helperPath], {
     env: {
@@ -417,6 +431,153 @@ function runCodexUsagePoll() {
       : `codex poll failed ${(stderr || stdout || `exit ${code}`).trim()}`);
     sendSnapshot();
   });
+}
+
+// ---- macOS menu bar (Tray) rendering ---------------------------------------
+// Mirrors the renderer's formatting rules (percent text, countdown, the 10 min
+// stale window) so both platforms report identically.
+
+const STALE_AFTER_SECONDS = 600;
+
+function pctText(value) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return '--';
+  }
+  return `${Math.round(Number(value))}`;
+}
+
+function formatCountdown(unix) {
+  const ts = Number(unix);
+  if (!Number.isFinite(ts) || ts <= 0) return '--';
+  const ms = ts * 1000 - Date.now();
+  if (ms <= 0) return '0m';
+  const mins = Math.max(0, Math.floor(ms / 60000));
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins ? `${hours}h${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours ? `${days}d${remHours}h` : `${days}d`;
+}
+
+// A live 5-hour window always resets in the future; a past reset means the
+// numbers are frozen even if the file's timestamp looks fresh.
+function isStaleData(data) {
+  if (!data || !data.available) return false;
+  const ts = Number(data.updatedAtUnix);
+  if (Number.isFinite(ts) && ts > 0 && Math.floor(Date.now() / 1000) - ts > STALE_AFTER_SECONDS) {
+    return true;
+  }
+  const reset = Number(data.hourlyResetUnix);
+  return Number.isFinite(reset) && reset > 0 && Math.floor(Date.now() / 1000) > reset + 120;
+}
+
+// `95·98 2d5h` = 5H remaining · 7D remaining, then the weekly reset countdown —
+// same fields the Windows strip shows.
+function quotaPair(data) {
+  if (!data || !data.available) return '--';
+  let text = `${pctText(data.hourlyRemaining)}·${pctText(data.weeklyRemaining)}`;
+  const reset = formatCountdown(data.weeklyResetUnix);
+  if (reset !== '--') {
+    text += ` ${reset}`;
+  }
+  return isStaleData(data) ? `${text}!` : text;
+}
+
+function formatTokensYi(tokens) {
+  const value = Number(tokens || 0);
+  if (!Number.isFinite(value) || value <= 0) return '0亿';
+  return `${(value / 100000000).toFixed(2)}亿`;
+}
+
+function formatMoney(value) {
+  const amount = Number(value || 0);
+  if (!Number.isFinite(amount)) return '$--';
+  return `$${amount.toFixed(amount >= 100 ? 0 : 2)}`;
+}
+
+function providerMenuLabel(name, data) {
+  if (!data || !data.available) {
+    return `${name}：暂不可用${data && data.message ? `（${data.message}）` : ''}`;
+  }
+  const plan = data.plan ? ` [${data.plan}]` : '';
+  const reset = formatCountdown(data.weeklyResetUnix);
+  const stale = isStaleData(data) ? '（数据已过期）' : '';
+  return `${name}${plan}：5H 剩 ${pctText(data.hourlyRemaining)}% · 7D 剩 ${pctText(data.weeklyRemaining)}%` +
+    (reset === '--' ? '' : ` · ${reset} 后重置`) + stale;
+}
+
+function usageMenuLabel(usage) {
+  if (!usage || !usage.available) {
+    return `CC Switch：${(usage && usage.message) || '用量不可用'}`;
+  }
+  const tokens = usage.total_tokens ?? usage.totalTokens ?? usage.tokens ?? 0;
+  const cost = usage.total_cost_usd ?? usage.totalCostUsd ?? usage.cost_usd ?? 0;
+  return `CC Switch ${usage.date || '今日'}：${formatTokensYi(tokens)} tokens · ${formatMoney(cost)} · ${usage.request_count || 0} 次请求`;
+}
+
+// Codex is hidden on machines that never configured it (no accounts registry),
+// so the title/menu don't carry a permanent "X --". Force-hide with
+// COCKPIT_HIDE_CODEX=1; force-show with COCKPIT_HIDE_CODEX=0.
+function codexHidden(snapshot) {
+  if (process.env.COCKPIT_HIDE_CODEX === '1') return true;
+  if (process.env.COCKPIT_HIDE_CODEX === '0') return false;
+  const codex = snapshot.codex;
+  return !(codex && (codex.available || codex.stale));
+}
+
+function buildTrayMenu(snapshot) {
+  const items = [
+    { label: providerMenuLabel('Claude Code', snapshot.claude), enabled: false }
+  ];
+  if (!codexHidden(snapshot)) {
+    items.push({ label: providerMenuLabel('Codex', snapshot.codex), enabled: false });
+  }
+  items.push(
+    { label: usageMenuLabel(snapshot.ccSwitch), enabled: false },
+    { type: 'separator' },
+    { label: 'Refresh Claude quota', click: runClaudeUsagePoll }
+  );
+  if (!codexHidden(snapshot)) {
+    items.push({ label: 'Refresh Codex quota', click: runCodexUsagePoll });
+  }
+  items.push(
+    { label: 'Refresh CC Switch usage', click: queryCcSwitchUsage },
+    { type: 'separator' },
+    { label: 'Open Cockpit data folder', click: () => shell.openPath(COCKPIT_DIR) },
+    { label: 'Quit', role: 'quit' }
+  );
+  return Menu.buildFromTemplate(items);
+}
+
+function updateTray(snapshot) {
+  if (!tray || tray.isDestroyed()) {
+    return;
+  }
+  const hideCodex = codexHidden(snapshot);
+  const parts = [`C ${quotaPair(snapshot.claude)}`];
+  if (!hideCodex) {
+    parts.push(`X ${quotaPair(snapshot.codex)}`);
+  }
+  const usage = snapshot.ccSwitch;
+  if (usage && usage.available) {
+    const tokens = usage.total_tokens ?? usage.totalTokens ?? usage.tokens ?? 0;
+    const cost = usage.total_cost_usd ?? usage.totalCostUsd ?? usage.cost_usd ?? 0;
+    parts.push(`${formatTokensYi(tokens)} ${formatMoney(cost)}`);
+  }
+  tray.setTitle(parts.join('  '), { fontType: 'monospacedDigit' });
+  tray.setToolTip('Cockpit Quota Monitor — C: Claude Code 5H·7D 剩余%' +
+    (hideCodex ? '' : ' / X: Codex 5H·7D 剩余%') + ' / 今日 CC Switch 用量');
+  tray.setContextMenu(buildTrayMenu(snapshot));
+}
+
+function createTray() {
+  // Empty image + text title = a text-only menu bar extra.
+  tray = new Tray(nativeImage.createEmpty());
+  tray.setTitle('C --', { fontType: 'monospacedDigit' });
+  logLine('tray created');
+  sendSnapshot();
 }
 
 function positionWindow() {
@@ -516,20 +677,28 @@ app.whenReady().then(() => {
   }
 
   app.setName('Cockpit Quota Monitor');
-  createWindow();
+  if (IS_MAC) {
+    // Menu bar extra only: no Dock icon, no floating window, no taskbar games.
+    if (app.dock) {
+      app.dock.hide();
+    }
+    createTray();
+  } else {
+    createWindow();
+    // Keep it pinned above the taskbar continuously (the "always foreground" fix).
+    topmostTimer = setInterval(keepOnTop, 1500);
+    ['display-added', 'display-removed', 'display-metrics-changed'].forEach((event) => {
+      screen.on(event, restorePosition);
+    });
+  }
   queryCcSwitchUsage();
   ccSwitchTimer = setInterval(queryCcSwitchUsage, 15000);
-  // Keep it pinned above the taskbar continuously (the "always foreground" fix).
-  topmostTimer = setInterval(keepOnTop, 1500);
   fs.watchFile(CLAUDE_STATUSLINE_FILE, { interval: 5000 }, sendSnapshot);
   // Pull the real Claude quota immediately, then keep it fresh on a slow,
   // self-rescheduling timer (runClaudeUsagePoll schedules its own next run).
   runClaudeUsagePoll();
   runCodexUsagePoll();
   codexUsageTimer = setInterval(runCodexUsagePoll, CODEX_POLL_MS);
-  ['display-added', 'display-removed', 'display-metrics-changed'].forEach((event) => {
-    screen.on(event, restorePosition);
-  });
 });
 
 ipcMain.handle('refresh-claude', () => {

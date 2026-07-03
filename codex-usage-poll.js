@@ -45,7 +45,14 @@ function resolveCodexCommand() {
     return process.env.CODEX_COMMAND;
   }
   if (process.platform !== 'win32') {
-    return 'codex';
+    // Electron launched outside a shell may not have the user's PATH, so probe
+    // the usual install locations before falling back to a bare `codex`.
+    const candidates = [
+      path.join(os.homedir(), '.local', 'bin', 'codex'),
+      '/opt/homebrew/bin/codex',
+      '/usr/local/bin/codex'
+    ];
+    return candidates.find((file) => fs.existsSync(file)) || 'codex';
   }
   try {
     const candidates = execFileSync('where.exe', ['codex'], { encoding: 'utf8' })
