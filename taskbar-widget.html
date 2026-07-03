@@ -1,0 +1,312 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Cockpit Quota Monitor</title>
+  <style>
+    /* Flat taskbar strip for a LIGHT taskbar: real product mark (colored) +
+       plain "5H: x%  7D: y%" readout in gray-black, then today's CC Switch
+       tokens / cost (also gray-black). Warm (Claude Code) left, blue (Codex)
+       right. Numbers are not status-colored. No wordmarks.
+       Manual refresh lives in the right-click menu. */
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, "等线", "Microsoft YaHei UI", sans-serif;
+
+      --ink:    oklch(0.93 0.006 255);   /* numbers + tokens — bright gray */
+      --ink2:   oklch(0.76 0.012 255);   /* 5H/7D labels */
+      --na:     oklch(0.58 0.010 255);   /* no data */
+      --codex:  oklch(0.52 0.19 268);    /* Codex deep indigo */
+      --claude: oklch(0.62 0.17 36);     /* Claude Code deep coral */
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      width: 100%;
+      height: 34px;
+      margin: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      user-select: none;
+    }
+
+    .bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 16px;
+      height: 34px;
+      padding: 0 6px;
+      -webkit-app-region: drag;            /* whole strip drags the widget */
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+    }
+
+    .seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+      transition: opacity 0.3s ease;
+    }
+
+    /* Data is older than the freshness window — dim it so frozen numbers don't
+       masquerade as live ones. Hover for the exact age. */
+    .seg.stale { opacity: 0.4; }
+
+    .icon { display: inline-flex; align-items: center; }
+    .icon svg { display: block; width: 16px; height: 16px; }
+    .ico-codex  { color: var(--codex); }
+    .ico-claude { color: var(--claude); }
+
+    /* one window = [5H:/7D:] [remaining %] */
+    .grp { display: inline-flex; align-items: baseline; gap: 5px; }
+    .grp + .grp { margin-left: 10px; }
+
+    .win { color: var(--ink2); font-weight: 600; font-size: 12.5px; }
+    .win::after { content: ":"; }
+
+    .val {
+      color: var(--ink);
+      font-weight: 700;
+      font-size: 13.5px;
+      font-variant-numeric: tabular-nums;   /* fixed-width digits → no width jitter */
+    }
+    .val.na { color: var(--na); }
+
+    /* today's CC Switch usage — tokens (亿) + cost, same gray-black */
+    .use { color: var(--ink); }
+    .use .val,
+    .cd {
+      font-weight: 600;
+      font-size: 12.5px;
+    }
+    .use .val.cost { margin-left: 6px; }
+
+    .cd {
+      color: var(--ink2);
+      font-variant-numeric: tabular-nums;
+    }
+    .cd.na { color: var(--na); }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <div class="seg" id="segCc" title="Claude Code 配额">
+      <span class="icon ico-claude">
+        <svg viewBox="0 0 24 24" fill-rule="evenodd"><defs><linearGradient id="ccGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="oklch(0.82 0.135 40)"/><stop offset="0.5" stop-color="oklch(0.65 0.17 37)"/><stop offset="1" stop-color="oklch(0.585 0.17 35)"/></linearGradient></defs><path fill="url(#ccGrad)" clip-rule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z"/></svg>
+      </span>
+      <span class="grp"><span class="win">5H</span><span class="val" id="ccHour">--</span></span>
+      <span class="grp"><span class="win">7D</span><span class="val" id="ccWeek">--</span><span class="cd" id="ccWeekReset">--</span></span>
+    </div>
+
+    <div class="seg" id="segCx" title="Codex 配额">
+      <span class="icon ico-codex">
+        <svg viewBox="0 0 24 24" fill-rule="evenodd"><defs><linearGradient id="cxGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="oklch(0.79 0.15 270)"/><stop offset="0.5" stop-color="oklch(0.565 0.19 268)"/><stop offset="1" stop-color="oklch(0.49 0.19 268)"/></linearGradient></defs><path fill="url(#cxGrad)" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/></svg>
+      </span>
+      <span class="grp"><span class="win">5H</span><span class="val" id="cxHour">--</span></span>
+      <span class="grp"><span class="win">7D</span><span class="val" id="cxWeek">--</span><span class="cd" id="cxWeekReset">--</span></span>
+    </div>
+
+    <div class="seg use" id="segUse" title="CC Switch 今日用量">
+      <span class="val tok" id="tokVal">--</span><span class="val cost" id="costVal">$--</span>
+    </div>
+
+  </div>
+
+  <script>
+    const { ipcRenderer } = require('electron');
+
+    const cxHour = document.getElementById('cxHour');
+    const cxWeek = document.getElementById('cxWeek');
+    const cxWeekReset = document.getElementById('cxWeekReset');
+    const ccHour = document.getElementById('ccHour');
+    const ccWeek = document.getElementById('ccWeek');
+    const ccWeekReset = document.getElementById('ccWeekReset');
+    const tokVal = document.getElementById('tokVal');
+    const costVal = document.getElementById('costVal');
+    const segCx = document.getElementById('segCx');
+    const segCc = document.getElementById('segCc');
+    const segUse = document.getElementById('segUse');
+    const bar = document.querySelector('.bar');
+    let latestSnapshot = null;
+
+    function pct(value) {
+      if (value === null || value === undefined || Number.isNaN(Number(value))) {
+        return '--';
+      }
+      return `${Math.round(Number(value))}%`;
+    }
+
+    function formatReset(unix) {
+      const ts = Number(unix);
+      if (!Number.isFinite(ts) || ts <= 0) return '';
+      const ms = ts * 1000 - Date.now();
+      if (ms <= 0) return '即将重置';
+      const mins = Math.round(ms / 60000);
+      if (mins < 60) return `${mins} 分钟后重置`;
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      return m ? `${h} 小时 ${m} 分钟后重置` : `${h} 小时后重置`;
+    }
+
+    function formatCountdown(unix) {
+      const ts = Number(unix);
+      if (!Number.isFinite(ts) || ts <= 0) return '--';
+      const ms = ts * 1000 - Date.now();
+      if (ms <= 0) return '0m';
+      const mins = Math.max(0, Math.floor(ms / 60000));
+      if (mins < 60) return `${mins}m`;
+      const hours = Math.floor(mins / 60);
+      const remMins = mins % 60;
+      if (hours < 24) return remMins ? `${hours}h${remMins}m` : `${hours}h`;
+      const days = Math.floor(hours / 24);
+      const remHours = hours % 24;
+      return remHours ? `${days}d${remHours}h` : `${days}d`;
+    }
+
+    // Numbers stay plain gray-black; only the no-data "--" is dimmed.
+    function applyVal(el, remaining) {
+      el.textContent = pct(remaining);
+      el.classList.toggle('na', el.textContent === '--');
+    }
+
+    function applyCountdown(el, unix) {
+      el.textContent = formatCountdown(unix);
+      el.classList.toggle('na', el.textContent === '--');
+    }
+
+    // Claude quota is refreshed by the OAuth usage poller. If auth breaks or the
+    // endpoint stops updating, flag old numbers as stale instead of pretending
+    // they are live.
+    const STALE_AFTER_SECONDS = 600;
+
+    function dataAgeSeconds(data) {
+      const ts = Number(data && data.updatedAtUnix);
+      if (!Number.isFinite(ts) || ts <= 0) return null;
+      return Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    }
+
+    // A live 5-hour window always resets in the future. If its reset time is
+    // already in the past, the values are frozen (e.g. an idle session kept
+    // re-stamping an old snapshot) even though the file's timestamp looks fresh.
+    function resetInPast(unix) {
+      const ts = Number(unix);
+      if (!Number.isFinite(ts) || ts <= 0) return false;
+      return Math.floor(Date.now() / 1000) > ts + 120;
+    }
+
+    function formatAge(seconds) {
+      if (seconds == null) return '';
+      if (seconds < 60) return `${seconds} 秒前`;
+      const mins = Math.floor(seconds / 60);
+      if (mins < 60) return `${mins} 分钟前`;
+      const hours = Math.floor(mins / 60);
+      const remMins = mins % 60;
+      if (hours < 24) return remMins ? `${hours} 小时 ${remMins} 分钟前` : `${hours} 小时前`;
+      const days = Math.floor(hours / 24);
+      const remHours = hours % 24;
+      return remHours ? `${days} 天 ${remHours} 小时前` : `${days} 天前`;
+    }
+
+    function refreshNote(refresh) {
+      if (!refresh) return '';
+      if (refresh.status === 'refreshing') return '\n正在刷新…';
+      if (refresh.status === 'error') return `\n刷新失败：${refresh.message || '未知错误'}`;
+      return '';
+    }
+
+    function setProvider(seg, hourEl, weekEl, weekResetEl, data, name, refresh) {
+      if (!data || !data.available) {
+        applyVal(hourEl, null);
+        applyVal(weekEl, null);
+        applyCountdown(weekResetEl, null);
+        seg.classList.remove('stale');
+        seg.title = `${name}配额暂不可用` + (data && data.message ? `（${data.message}）` : '') + refreshNote(refresh);
+        return;
+      }
+      applyVal(hourEl, data.hourlyRemaining);
+      applyVal(weekEl, data.weeklyRemaining);
+      applyCountdown(weekResetEl, data.weeklyResetUnix);
+      const rw = formatReset(data.weeklyResetUnix);
+      const plan = data.plan ? ` [${data.plan}]` : '';
+      const age = dataAgeSeconds(data);
+      const stale = (age != null && age > STALE_AFTER_SECONDS) || resetInPast(data.hourlyResetUnix);
+      seg.classList.toggle('stale', stale);
+      const isClaude = name === 'Claude Code';
+      const staleHint = stale
+        ? (isClaude ? '（已过期，需重新登录 Claude Code）' : '（已过期）')
+        : '';
+      const freshLine = age == null ? '' : `\n数据更新于 ${formatAge(age)}${staleHint}`;
+      seg.title =
+        `${name}${plan}\n` +
+        `5 小时剩 ${pct(data.hourlyRemaining)}\n` +
+        `每周剩 ${pct(data.weeklyRemaining)}${rw ? ' · ' + rw : ''}` +
+        freshLine +
+        refreshNote(refresh);
+    }
+
+    // Token count in 亿 (hundred-millions), matching the CC Switch stats page unit.
+    function formatTokens(tokens) {
+      const value = Number(tokens || 0);
+      if (!Number.isFinite(value) || value <= 0) {
+        return '0亿';
+      }
+      return `${(value / 100000000).toFixed(2)}亿`;
+    }
+
+    function formatMoney(value) {
+      const amount = Number(value || 0);
+      if (!Number.isFinite(amount)) {
+        return '$--';
+      }
+      return `$${amount.toFixed(amount >= 100 ? 0 : 2)}`;
+    }
+
+    function renderUsage(usage) {
+      if (!usage || !usage.available) {
+        tokVal.textContent = '--';
+        costVal.textContent = '$--';
+        segUse.title = usage && usage.message ? usage.message : 'CC Switch 用量不可用';
+        return;
+      }
+      const tokens = usage.total_tokens ?? usage.totalTokens ?? usage.tokens ?? 0;
+      const cost = usage.total_cost_usd ?? usage.totalCostUsd ?? usage.cost_usd ?? 0;
+      tokVal.textContent = formatTokens(tokens);
+      costVal.textContent = formatMoney(cost);
+      segUse.title = `CC Switch ${usage.date || '今日'} · ${usage.request_count || 0} 次请求 · ${usage.source || 'db'}`;
+    }
+
+    // Tell the main process how wide we actually are, so it can shrink the
+    // window to fit (keeps the transparent strip from blocking the taskbar).
+    function reportSize() {
+      const width = Math.ceil(bar.getBoundingClientRect().width) + 6;
+      ipcRenderer.send('content-size', { width });
+    }
+
+    ipcRenderer.on('snapshot', (_event, snapshot) => {
+      latestSnapshot = snapshot;
+      setProvider(segCc, ccHour, ccWeek, ccWeekReset, snapshot.claude, 'Claude Code', snapshot.refresh);
+      setProvider(segCx, cxHour, cxWeek, cxWeekReset, snapshot.codex, 'Codex', null);
+      renderUsage(snapshot.ccSwitch);
+      requestAnimationFrame(reportSize);
+    });
+
+    // Re-render every 15s so the data age (and the stale dimming) stays current
+    // even when no new snapshot arrives between interactive sessions.
+    setInterval(() => {
+      if (!latestSnapshot) return;
+      setProvider(segCc, ccHour, ccWeek, ccWeekReset, latestSnapshot.claude, 'Claude Code', latestSnapshot.refresh);
+      setProvider(segCx, cxHour, cxWeek, cxWeekReset, latestSnapshot.codex, 'Codex', null);
+      requestAnimationFrame(reportSize);
+    }, 15000);
+
+    window.addEventListener('load', () => requestAnimationFrame(reportSize));
+  </script>
+</body>
+</html>

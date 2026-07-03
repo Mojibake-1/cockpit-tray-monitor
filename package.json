@@ -1,0 +1,12 @@
+{
+  "name": "cockpit-tray-monitor",
+  "version": "0.1.0",
+  "description": "Small Windows taskbar quota monitor for Claude Code, Codex, and CC Switch usage.",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^41.1.1"
+  }
+}
