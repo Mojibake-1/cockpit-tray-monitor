@@ -251,15 +251,35 @@ function remainingPct(used) {
   return used == null ? null : Math.max(0, Math.min(100, 100 - used));
 }
 
+// Per-model weekly caps now arrive in the `limits[]` array as `weekly_scoped`
+// entries carrying a used `percent`, a `resets_at`, and a `severity` — not as the
+// (now-null) `seven_day_<model>` blocks. This finds the one for a given model.
+function findScopedLimit(usage, modelName) {
+  const limits = Array.isArray(usage.limits) ? usage.limits : [];
+  const target = String(modelName).toLowerCase();
+  return limits.find((limit) => limit && limit.kind === 'weekly_scoped' &&
+    limit.scope && limit.scope.model &&
+    String(limit.scope.model.display_name || '').toLowerCase() === target) || null;
+}
+
+function usedFromPercent(value) {
+  if (value == null) return null;
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, n));
+}
+
 function buildStatus(usage) {
   const now = Date.now();
   const fiveHour = usage.five_hour || null;
   const sevenDay = usage.seven_day || null;
   const sonnet = usage.seven_day_sonnet || null;
+  const fable = findScopedLimit(usage, 'Fable');
 
   const hourlyUsed = usedPct(fiveHour);
   const weeklyUsed = usedPct(sevenDay);
   const sonnetUsed = usedPct(sonnet);
+  const fableUsed = fable ? usedFromPercent(fable.percent) : null;
 
   return {
     version: '1.0',
@@ -281,7 +301,12 @@ function buildStatus(usage) {
       sonnet_weekly_percentage: remainingPct(sonnetUsed),
       sonnet_weekly_used_percentage: sonnetUsed,
       sonnet_weekly_reset_time: sonnet ? toUnix(sonnet.resets_at) : null,
-      sonnet_weekly_window_present: sonnetUsed != null
+      sonnet_weekly_window_present: sonnetUsed != null,
+      fable_weekly_percentage: remainingPct(fableUsed),
+      fable_weekly_used_percentage: fableUsed,
+      fable_weekly_reset_time: fable ? toUnix(fable.resets_at) : null,
+      fable_weekly_severity: fable ? (fable.severity || null) : null,
+      fable_weekly_window_present: fableUsed != null
     }
   };
 }

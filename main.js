@@ -153,7 +153,10 @@ function readClaudeStatus() {
     hourlyReset: quota.hourly_reset_at || quota.hourly_reset || null,
     weeklyReset: quota.weekly_reset_at || quota.weekly_reset || null,
     hourlyResetUnix: quota.hourly_reset_time || quota.hourly_reset_unix || null,
-    weeklyResetUnix: quota.weekly_reset_time || quota.weekly_reset_unix || null
+    weeklyResetUnix: quota.weekly_reset_time || quota.weekly_reset_unix || null,
+    fableWeeklyRemaining: quota.fable_weekly_percentage ?? null,
+    fableWeeklyResetUnix: quota.fable_weekly_reset_time || null,
+    fableWeeklySeverity: quota.fable_weekly_severity || null
   };
   return lastClaude;
 }
@@ -485,6 +488,21 @@ function quotaPair(data) {
   return isStaleData(data) ? `${text}!` : text;
 }
 
+// Fable weekly cap gets its own color cue: the API's severity if present, else
+// a traffic-light threshold on remaining %. macOS renders these emoji in color
+// inside the otherwise-monochrome menu bar title.
+function fableDot(data) {
+  const severity = data && data.fableWeeklySeverity;
+  const remaining = Number(data && data.fableWeeklyRemaining);
+  if (severity === 'critical' || (Number.isFinite(remaining) && remaining < 15)) return '🔴';
+  if (severity === 'warning' || (Number.isFinite(remaining) && remaining < 40)) return '🟡';
+  return '🟢';
+}
+
+function hasFable(data) {
+  return data && data.available && data.fableWeeklyRemaining != null;
+}
+
 function formatTokensYi(tokens) {
   const value = Number(tokens || 0);
   if (!Number.isFinite(value) || value <= 0) return '0亿';
@@ -531,6 +549,15 @@ function buildTrayMenu(snapshot) {
   const items = [
     { label: providerMenuLabel('Claude Code', snapshot.claude), enabled: false }
   ];
+  if (hasFable(snapshot.claude)) {
+    const claude = snapshot.claude;
+    const reset = formatCountdown(claude.fableWeeklyResetUnix);
+    items.push({
+      label: `${fableDot(claude)} Fable：周剩 ${pctText(claude.fableWeeklyRemaining)}%` +
+        (reset === '--' ? '' : ` · ${reset} 后重置`),
+      enabled: false
+    });
+  }
   if (!codexHidden(snapshot)) {
     items.push({ label: providerMenuLabel('Codex', snapshot.codex), enabled: false });
   }
@@ -556,7 +583,13 @@ function updateTray(snapshot) {
     return;
   }
   const hideCodex = codexHidden(snapshot);
-  const parts = [`C ${quotaPair(snapshot.claude)}`];
+  const claude = snapshot.claude;
+  const parts = [`C ${quotaPair(claude)}`];
+  if (hasFable(claude)) {
+    const reset = formatCountdown(claude.fableWeeklyResetUnix);
+    parts.push(`${fableDot(claude)}F ${pctText(claude.fableWeeklyRemaining)}` +
+      (reset === '--' ? '' : ` ${reset}`));
+  }
   if (!hideCodex) {
     parts.push(`X ${quotaPair(snapshot.codex)}`);
   }
@@ -568,6 +601,7 @@ function updateTray(snapshot) {
   }
   tray.setTitle(parts.join('  '), { fontType: 'monospacedDigit' });
   tray.setToolTip('Cockpit Quota Monitor — C: Claude Code 5H·7D 剩余%' +
+    (hasFable(claude) ? ' / F: Fable 周剩余%(🟢🟡🔴)' : '') +
     (hideCodex ? '' : ' / X: Codex 5H·7D 剩余%') + ' / 今日 CC Switch 用量');
   tray.setContextMenu(buildTrayMenu(snapshot));
 }
